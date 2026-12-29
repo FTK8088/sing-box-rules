@@ -1,83 +1,107 @@
 name: Build Sing-box SRS
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - direct.json
+      - proxy_domain.json
+      - add_rules.py
+      - .github/workflows/build-srs.yml
   schedule:
-    - cron: '0 0 * * *'   # 每天 UTC 0 点运行（北京时间早上 8 点）
-  workflow_dispatch:       # 允许手动触发
+    - cron: '0 0 * * *' # 北京时间每天 08:00
+  workflow_dispatch:
 
-# 防止定时任务和手动任务同时推送，后启动的任务等待前一个任务完成。
 concurrency:
   group: build-srs-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   build:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write   # 允许推送到仓库
-
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      # 排队期间分支可能已更新，使用运行时的分支最新版本。
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.ref }}
 
-      - name: Download sing-box binary
+      - name: Download and verify sing-box
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # 获取最新版本号
-          RAW_VERSION=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep tag_name | cut -d '"' -f 4)
-          SINGBOX_VERSION=${RAW_VERSION#v}
-          echo "Latest sing-box version: $SINGBOX_VERSION"
+          set -euo pipefail
+          gh api repos/SagerNet/sing-box/releases/latest > release.json
+          version=$(jq -er '.tag_name | ltrimstr("v") | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' release.json)
+          name="sing-box-$version-linux-amd64"
+          digest=$(jq -er --arg file "$name.tar.gz" '
+            .assets[] | select(.name == $file) | .digest
+            | select(test("^sha256:[a-f0-9]{64}$"))
+          ' release.json)
+          curl -fsSL --retry 3 --max-time 120 -o sing-box.tar.gz \
+            "https://github.com/SagerNet/sing-box/releases/download/v$version/$name.tar.gz"
+          echo "${digest#sha256:}  sing-box.tar.gz" > sing-box.sha256
+          sha256sum -c sing-box.sha256
+          tar -xzf sing-box.tar.gz "$name"
+          echo "$PWD/$name" >> "$GITHUB_PATH"
 
-          # 下载 Linux AMD64 版
-          curl -L -o sing-box.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${RAW_VERSION}/sing-box-${SINGBOX_VERSION}-linux-amd64.tar.gz"
-          tar -xzf sing-box.tar.gz
-          mv sing-box-* sing-box
-          chmod +x sing-box/sing-box
-
-      - name: Download AWAvenue rule JSON and Compile to SRS
+      - name: Fetch upstream rules and compile all four sets
         run: |
-          curl -L -o AWAvenue-Ads-Rule-Singbox.json https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox.json
-          ./sing-box/sing-box rule-set compile --output AWAvenue-Ads-Rule-Singbox.srs AWAvenue-Ads-Rule-Singbox.json
+          set -euo pipefail
+          sing-box version
+          work=$(mktemp -d)
+          cd "$work"
+          curl -fsSL --retry 3 --max-time 60 -o AWAvenue-Ads-Rule-Singbox.json \
+            https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/Filters/AWAvenue-Ads-Rule-Singbox.json
+          curl -fsSL --retry 3 --max-time 60 -o bbc.json \
+            https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/refs/heads/sing/geo/geosite/bbc.json
+          python3 "$GITHUB_WORKSPACE/add_rules.py"
+          cp "$GITHUB_WORKSPACE"/{direct,proxy_domain}.json .
+          for name in direct proxy_domain bbc AWAvenue-Ads-Rule-Singbox; do
+            sing-box rule-set compile -o "$name.srs" "$name.json"
+            sing-box rule-set decompile -o "$name.check.json" "$name.srs"
+            # 检查反编译产物，并从源码取样。支持单个域名和域名数组。
+            jq -e '.rules | length > 0' "$name.check.json" > /dev/null
+            domain=$(jq -er '[.rules[] | (.domain, .domain_suffix)] | flatten
+              | map(select(type == "string" and length > 0)) | first' "$name.json")
+            if [[ "$name" == bbc ]]; then
+              domain=www.bbc.co.uk
+            fi
+            echo "Testing $name with $domain"
+            sing-box rule-set match -f binary "$name.srs" "$domain" 2>&1 | grep -F 'match rules'
+          done
+          cp ./*.srs "$GITHUB_WORKSPACE/"
 
-      - name: Change BBC Rules and Compile to SRS
+      - name: Publish verified rule sets
         run: |
-          curl -L -o bbc.json https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/refs/heads/sing/geo/geosite/bbc.json
-          python3 add_rules.py
-          ./sing-box/sing-box rule-set compile --output bbc.srs bbc.json
-
-      - name: Compile direct.json to SRS
-        run: |
-          ./sing-box/sing-box rule-set compile --output direct.srs direct.json
-
-      - name: Compile proxy_domain.json to SRS
-        run: |
-          ./sing-box/sing-box rule-set compile --output proxy_domain.srs proxy_domain.json
-
-      - name: Commit and push all SRS files
-        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # 自动同步仓库根目录下所有编译产物，新增规则时无需再维护文件列表。
-          mapfile -d '' srs_files < <(find . -maxdepth 1 -type f -name '*.srs' -print0)
-          if [ "${#srs_files[@]}" -eq 0 ]; then
-            echo "No SRS files were generated."
-            exit 1
-          fi
-
-          git add -f -- "${srs_files[@]}"
-
-          # 即使产物内容未变化，也记录本次编译和同步已经成功执行。
+          git add -f -- direct.srs proxy_domain.srs bbc.srs AWAvenue-Ads-Rule-Singbox.srs
+          git diff --cached --stat
           git commit --allow-empty -m "Auto sync SRS files $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
-          # 若运行期间远端分支发生变化，先重放本次提交再推送，避免覆盖远端提交。
+          # 仅在远端未更新时重试网络故障，避免把旧产物重放到新源码上。
           for attempt in 1 2 3; do
-            git pull --rebase origin "${GITHUB_REF_NAME}"
-            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            if git push origin "HEAD:$GITHUB_REF"; then
               exit 0
             fi
-            echo "Push attempt ${attempt} failed; retrying..."
-            sleep $((attempt * 2))
+            remote=$(git ls-remote --refs origin "$GITHUB_REF" | cut -f1) || remote=""
+            if [[ "$remote" == "$(git rev-parse HEAD)" ]]; then
+              exit 0
+            fi
+            if [[ -n "$remote" && "$remote" != "$(git rev-parse HEAD^)" ]]; then
+              echo "::error::Branch changed during build. Rebuild from the latest source."
+              exit 1
+            fi
+            sleep "$((attempt * 2))"
           done
-
-          echo "Failed to push SRS files after 3 attempts."
           exit 1
